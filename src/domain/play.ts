@@ -52,6 +52,7 @@ export interface Formation {
   name: string;
   description?: string;
   lineup: Alignment[];
+  hidden?: true;
 }
 
 export interface SavedRoute {
@@ -60,7 +61,7 @@ export interface SavedRoute {
   route: Route;
 }
 
-export const defaultField: MarkedField = { width: 40, startYard: 40, losYard: 40, endZoneDepth: 10, backfield: 10 };
+export const defaultField: MarkedField = { width: 40, startYard: 40, losYard: 25, endZoneDepth: 0, backfield: 0 };
 export const routeColor = "#e0e9df";
 export const nameLimit = 80;
 export const labelLimit = 5;
@@ -166,6 +167,7 @@ export function validRoute(value: unknown): value is Route {
 
 export function validFormation(value: unknown): value is Formation {
   return object(value) && text(value.id) && text(value.name) && lineup(value.lineup) && value.lineup.length > 0
+    && (value.hidden === undefined || value.hidden === true)
     && (value.description === undefined || (typeof value.description === "string" && value.description.length <= 240));
 }
 

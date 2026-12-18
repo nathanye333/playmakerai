@@ -1,0 +1,52 @@
+.screen {
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+}
+
+.card {
+  width: min(100%, 410px);
+  padding: clamp(20px, 6vw, 32px);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  display: grid;
+  gap: 16px;
+}
+
+.brand, .hint {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.form, .form label {
+  display: grid;
+  gap: 8px;
+}
+
+.form { gap: 12px; }
+.form label { font-weight: 600; }
+.form input { min-height: 40px; padding: 8px 10px; font-weight: 400; }
+.form button { min-height: 40px; }
+
+.divider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.divider::before, .divider::after {
+  content: "";
+  flex: 1;
+  border-top: 1px solid var(--line);
+}
+
+.switch {
+  justify-self: center;
+  border-color: transparent;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}

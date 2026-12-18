@@ -7,14 +7,25 @@ import { convertSegment, moveHandle, routeFromPoints, routePath } from "./routes
 describe("play geometry", () => {
   it("keeps depth relative to the line of scrimmage when snapping and clamping", () => {
     expect(clampPosition({ x: 40.2, y: -4.24 }, defaultField, .5)).toEqual({ x: 40, y: -4 });
-    expect(clampPosition({ x: -20, y: 80 }, defaultField)).toEqual({ x: 0, y: 50 });
+    expect(clampPosition({ x: -20, y: 80 }, defaultField)).toEqual({ x: 0, y: 25 });
+  });
+
+  it("starts all seven players inside the marked 40 yards", () => {
+    const play = createPlay();
+    const { aheadLos, behindLos } = fieldBounds(play.field);
+    expect(aheadLos + behindLos).toBe(40);
+    expect(play.players).toHaveLength(7);
+    for (const { position } of play.players) {
+      expect(position.y).toBeGreaterThan(-behindLos);
+      expect(position.y).toBeLessThan(aheadLos);
+    }
   });
 
   it("keeps yard lines relative to the goal and preserves route offsets when resizing the field", () => {
     const play = createPlay();
     const receiver = play.players.find(({ slot }) => slot === "Z")!;
     receiver.route = routes[0].route;
-    const field = { ...defaultField, width: 30, startYard: 45, losYard: 25, endZoneDepth: 8 };
+    const field = { ...defaultField, width: 30, startYard: 45, losYard: 25, endZoneDepth: 8, backfield: 10 };
     const edited = resizeField(play, field);
     expect(fieldBounds(field)).toEqual({ aheadLos: 33, behindLos: 30 });
     expect(edited.players.find(({ slot }) => slot === "Z")).toEqual({ ...receiver, position: { x: 30, y: 0 } });

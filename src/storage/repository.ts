@@ -20,7 +20,7 @@ export interface Stored<T> {
 
 export class SaveConflict extends Error {
   constructor() {
-    super("This play was updated in another tab.");
+    super("This item changed in another tab.");
     this.name = "SaveConflict";
   }
 }
@@ -66,6 +66,28 @@ function result<T>(request: IDBRequest<T>): Promise<T> {
   });
 }
 
+async function write<K extends Store>(store: K, id: string, revision: number, update: (collection: IDBObjectStore) => void) {
+  const db = await database();
+  return new Promise<void>((resolve, reject) => {
+    const transaction = db.transaction(store, "readwrite");
+    const collection = transaction.objectStore(store);
+    const request = collection.get(id);
+    let failure: unknown;
+    transaction.oncomplete = () => resolve();
+    transaction.onabort = () => reject(failure ?? transaction.error ?? new Error("The change was interrupted."));
+    request.onsuccess = () => {
+      try {
+        const current = request.result === undefined ? undefined : validate(store, request.result);
+        if ((current?.revision ?? 0) !== revision) throw new SaveConflict();
+        update(collection);
+      } catch (error) {
+        failure = error;
+        transaction.abort();
+      }
+    };
+  });
+}
+
 export const repository = {
   async list<K extends Store>(store: K) {
     const db = await database();
@@ -81,25 +103,12 @@ export const repository = {
 
   async save<K extends Store>(store: K, data: Collection[K], revision = 0) {
     if (!validators[store](data)) throw new Error("This document contains invalid values.");
-    const db = await database();
-    return new Promise<Stored<Collection[K]>>((resolve, reject) => {
-      const transaction = db.transaction(store, "readwrite");
-      const collection = transaction.objectStore(store);
-      const request = collection.get(data.id);
-      const record = { id: data.id, data, schemaVersion: 1 as const, revision: revision + 1, updatedAt: Date.now() };
-      let failure: unknown;
-      transaction.oncomplete = () => resolve(record);
-      transaction.onabort = () => reject(failure ?? transaction.error ?? new Error("The save was interrupted."));
-      request.onsuccess = () => {
-        try {
-          const current = request.result === undefined ? undefined : validate(store, request.result);
-          if ((current?.revision ?? 0) !== revision) throw new SaveConflict();
-          collection.put(record);
-        } catch (error) {
-          failure = error;
-          transaction.abort();
-        }
-      };
-    });
+    const record = { id: data.id, data, schemaVersion: 1 as const, revision: revision + 1, updatedAt: Date.now() };
+    await write(store, data.id, revision, (collection) => collection.put(record));
+    return record;
+  },
+
+  async remove(store: Store, id: string, revision: number) {
+    await write(store, id, revision, (collection) => collection.delete(id));
   },
 };

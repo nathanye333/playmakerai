@@ -58,7 +58,7 @@ test("draws, edits and reuses a route and formation after a browser restart", as
     await page.getByRole("button", { name: "Formations", exact: true }).click();
     await saveLibraryEntry(page, "Save formation", "Trips wide");
     await page.getByRole("button", { name: "Back to saved plays" }).click();
-    await page.getByRole("button", { name: /Trips flood/ }).click();
+    await page.getByRole("button", { name: /^Trips flood/ }).click();
     await expect(route).toHaveAttribute("d", originalPath!);
     url = page.url();
   } finally {
@@ -247,8 +247,9 @@ test("pans with the right mouse button without moving the selected player or add
 test("edits the field and starting line, then keeps the geometry after undo, redo, and reload", async ({ page }) => {
   await startPlay(page);
   const field = page.getByTestId("field");
+  await expect(page.getByText("40 × 40 yd")).toBeVisible();
   await expect(field.getByText("40", { exact: true })).toHaveCount(2);
-  await expect(field.getByText("END ZONE", { exact: true })).toBeVisible();
+  await expect(field.getByText("END ZONE", { exact: true })).toHaveCount(0);
   const settings = page.getByRole("button", { name: "Field settings" });
   const dialog = page.getByRole("dialog");
   const width = dialog.getByRole("spinbutton", { name: "Field width (yd)" });
@@ -256,7 +257,8 @@ test("edits the field and starting line, then keeps the geometry after undo, red
   const scrimmage = dialog.getByRole("spinbutton", { name: "Line of scrimmage (yard line)" });
   await settings.click();
   await expect(start).toHaveValue("40");
-  await expect(scrimmage).toHaveValue("40");
+  await expect(scrimmage).toHaveValue("25");
+  await expect(dialog.getByRole("spinbutton", { name: "End zone depth (yd)" })).toHaveValue("0");
   await width.fill("30");
   await start.fill("45");
   await scrimmage.fill("46");
@@ -264,7 +266,7 @@ test("edits the field and starting line, then keeps the geometry after undo, red
   const apply = dialog.getByRole("button", { name: "Apply field settings" });
   await apply.click();
   await expect(dialog.getByRole("alert")).toContainText("between the goal line (0) and the start yard line");
-  await scrimmage.fill("25");
+  await scrimmage.fill("20");
   await apply.click();
   await expect(page.getByText("30 × 53 yd")).toBeVisible();
   await expect(field.getByText("45", { exact: true })).toHaveCount(2);
@@ -277,5 +279,133 @@ test("edits the field and starting line, then keeps the geometry after undo, red
   await settings.click();
   await expect(width).toHaveValue("30");
   await expect(start).toHaveValue("45");
-  await expect(scrimmage).toHaveValue("25");
+  await expect(scrimmage).toHaveValue("20");
+});
+
+test("opens, renames, and deletes saved plays from their action menu", async ({ page }) => {
+  await startPlay(page);
+  const playUrl = page.url();
+  const title = page.getByRole("textbox", { name: "Play name" });
+  await title.fill("Quick out");
+  await title.press("Enter");
+  await page.getByRole("button", { name: "Back to saved plays" }).click();
+
+  const row = page.getByRole("button", { name: /^Quick out/ });
+  const menu = page.getByRole("menu");
+  await row.click({ button: "right" });
+  await menu.getByRole("menuitem", { name: "Edit", exact: true }).click();
+  await expect(page).toHaveURL(playUrl);
+  await expect(title).toHaveValue("Quick out");
+  await page.getByRole("button", { name: "Back to saved plays" }).click();
+
+  await row.focus();
+  await row.press("Shift+F10");
+  await expect(menu.getByRole("menuitem", { name: "Edit", exact: true })).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("textbox", { name: "Name" }).fill("Quick out left");
+  await dialog.getByRole("button", { name: "Rename", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await page.reload();
+  const renamed = page.getByRole("button", { name: /^Quick out left/ });
+  await expect(renamed).toBeVisible();
+  await page.getByRole("button", { name: "Actions for Quick out left" }).click();
+  await menu.getByRole("menuitem", { name: "Delete", exact: true }).click();
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(renamed).toBeVisible();
+  await renamed.click({ button: "right" });
+  await menu.getByRole("menuitem", { name: "Delete", exact: true }).click();
+  await dialog.getByRole("button", { name: "Delete", exact: true }).click();
+  await expect(page.getByText("No saved plays yet.")).toBeVisible();
+  await page.goto(playUrl);
+  await expect(page.getByRole("heading", { name: "Play unavailable" })).toBeVisible();
+});
+
+test("edits and renames a starter formation and persists deletion of starter and custom entries", async ({ page }) => {
+  await startPlay(page);
+  const library = page.getByRole("complementary", { name: "Library" });
+  const menu = page.getByRole("menu");
+  const dialog = page.getByRole("dialog");
+  await library.getByRole("button", { name: /^Balanced/ }).click({ button: "right" });
+  await menu.getByRole("menuitem", { name: "Edit", exact: true }).click();
+  const player = page.getByTestId("player-X");
+  await expect(page.getByRole("textbox", { name: "Formation name" })).toHaveValue("Balanced");
+  await expect(page.getByRole("button", { name: "Point route" })).toHaveCount(0);
+  await page.getByRole("textbox", { name: "Description" }).fill("Wider X split");
+  await page.getByRole("combobox", { name: "Grid snapping" }).selectOption("0.5");
+  const start = await fieldPosition(page, 5, 0);
+  const end = await fieldPosition(page, 8.5, 0);
+  await page.mouse.move(start.x, start.y);
+  await page.mouse.down();
+  await page.mouse.move(end.x, end.y, { steps: 6 });
+  await page.mouse.up();
+  await expect(player).toHaveAttribute("transform", "translate(8.5 0)");
+  await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await expect(player).toHaveAttribute("transform", "translate(5 0)");
+  await page.getByRole("button", { name: "Redo", exact: true }).click();
+  await page.getByRole("button", { name: "Save formation", exact: true }).click();
+  await expect(page.getByRole("textbox", { name: "Play name" })).toBeVisible();
+  await expect(player).toHaveAttribute("transform", "translate(5 0)");
+  await expect(library.getByRole("button", { name: "Balanced Wider X split" })).toBeVisible();
+  await library.getByRole("button", { name: "Actions for Balanced", exact: true }).click();
+  await menu.getByRole("menuitem", { name: "Rename", exact: true }).click();
+  await dialog.getByRole("textbox", { name: "Name" }).fill("Balanced wide");
+  await dialog.getByRole("button", { name: "Rename", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await page.reload();
+  const renamed = library.getByRole("button", { name: "Balanced wide Wider X split" });
+  await renamed.click();
+  await expect(player).toHaveAttribute("transform", "translate(8.5 0)");
+
+  await saveLibraryEntry(page, "Save formation", "Scout look");
+  for (const name of ["Scout look", "Balanced wide"]) {
+    await library.getByRole("button", { name: "Actions for " + name, exact: true }).click();
+    await menu.getByRole("menuitem", { name: "Delete", exact: true }).click();
+    await dialog.getByRole("button", { name: "Delete", exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+  }
+  await expect(page.getByRole("status")).toHaveText("Saved");
+  await page.reload();
+  await expect(library.getByRole("button", { name: /^Doubles/ })).toBeVisible();
+  await expect(library.getByRole("button", { name: /^Balanced/ })).toHaveCount(0);
+  await expect(library.getByRole("button", { name: "Scout look", exact: true })).toHaveCount(0);
+  await expect(player).toHaveAttribute("transform", "translate(8.5 0)");
+});
+
+test("replaces an existing formation with the current lineup without saving its routes", async ({ page }) => {
+  await startPlay(page);
+  await saveLibraryEntry(page, "Save formation", "Practice look");
+  await page.getByTestId("player-X").click();
+  const x = page.getByRole("spinbutton", { name: "X position" });
+  await x.fill("9");
+  await x.press("Enter");
+  await page.getByRole("button", { name: "Routes", exact: true }).click();
+  await page.getByRole("button", { name: "Slant", exact: true }).click();
+  await page.getByRole("button", { name: "Formations", exact: true }).click();
+  await page.getByRole("button", { name: "Save formation", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("combobox", { name: "Save to" }).selectOption({ label: "Practice look" });
+  await dialog.getByRole("button", { name: "Replace formation" }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByTestId("route-X")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Practice look", exact: true })).toHaveCount(1);
+
+  await page.getByRole("button", { name: "Back to saved plays" }).click();
+  await page.getByRole("button", { name: "New play" }).click();
+  await page.getByTestId("player-X").click();
+  await page.getByRole("button", { name: "Delete player", exact: true }).click();
+  const savedFormation = page.getByRole("button", { name: "Practice look", exact: true });
+  await savedFormation.click();
+  await expect(page.getByTestId("player-X")).toHaveAttribute("transform", "translate(9 0)");
+  await expect(page.getByTestId("route-X")).toHaveCount(0);
+
+  await savedFormation.click({ button: "right" });
+  await page.getByRole("menuitem", { name: "Edit" }).click();
+  await page.getByTestId("player-X").click();
+  await page.keyboard.press("ArrowRight");
+  await expect(page.getByTestId("player-X")).toHaveAttribute("transform", "translate(9.25 0)");
+  await page.getByRole("button", { name: "Cancel formation edit" }).click();
+  await savedFormation.click();
+  await expect(page.getByTestId("player-X")).toHaveAttribute("transform", "translate(9 0)");
 });

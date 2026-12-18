@@ -2,6 +2,7 @@ import { BookmarkPlus, Copy, Plus, Trash2, X } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { labelLimit, type Formation, type Player, type Point, type Route, type SavedRoute } from "../domain/play";
 import type { Handle } from "../domain/routes";
+import { ItemActions, type ItemAction } from "./ItemActions";
 
 export function CommitField({ label, value, limit, min, max, onCommit, hiddenLabel = false }: {
   label: string;
@@ -44,6 +45,7 @@ interface LibraryProps {
   error: string;
   onClose: () => void;
   onFormation: (formation: Formation) => void;
+  onFormationAction: (action: ItemAction, formation: Formation) => void;
   onRoute: (route: SavedRoute, scale: number, mirror: boolean) => void;
   onSaveFormation: () => void;
   onSaveRoute: () => void;
@@ -56,9 +58,11 @@ export function Library(props: LibraryProps) {
 
   function formationList(formations: Formation[]) {
     return <div className="library-list">{formations.map((formation) => (
-      <button key={formation.id} className="library-row" onClick={() => props.onFormation(formation)}>
-        <span><strong>{formation.name}</strong>{formation.description && <small>{formation.description}</small>}</span>
-      </button>
+      <ItemActions key={formation.id} name={formation.name} onAction={(action) => props.onFormationAction(action, formation)}>
+        <button className="library-row" onClick={() => props.onFormation(formation)}>
+          <span><strong>{formation.name}</strong>{formation.description && <small>{formation.description}</small>}</span>
+        </button>
+      </ItemActions>
     ))}</div>;
   }
 
@@ -107,6 +111,7 @@ interface InspectorProps {
   player?: Player;
   count: number;
   handle?: Handle;
+  formationDetails?: ReactNode;
   onClose: () => void;
   onAdd: () => void;
   onDuplicate: () => void;
@@ -132,6 +137,7 @@ export function Inspector(props: InspectorProps) {
     <div className="panel-heading"><span>Inspector</span>
       <button className="icon-button panel-close" aria-label="Close inspector" onClick={props.onClose}><X size={18} /></button></div>
     <div className="panel-scroll inspector-content">
+      {props.formationDetails}
       {player ? <>
         <div className="inspector-player"><strong>Player {player.label}</strong><small>{player.slot} lineup slot</small></div>
         <CommitField key={player.id} label="Player label" value={player.label} limit={labelLimit} onCommit={props.onLabel} />
@@ -144,6 +150,7 @@ export function Inspector(props: InspectorProps) {
           <button className="secondary" disabled={count >= 7} onClick={props.onDuplicate}><Copy size={14} />Duplicate</button>
           <button className="icon-button secondary danger" aria-label="Delete player" onClick={props.onDelete}><Trash2 size={15} /></button>
         </div>
+        {!props.formationDetails && <>
         <div className="inspector-divider" />
         <h3 className="inspector-subtitle">Route</h3>
         {route && segment && point ? <>
@@ -175,7 +182,8 @@ export function Inspector(props: InspectorProps) {
           </div>
         </> : <div className="inspector-empty"><p>Draw a route on the field or choose a preset.</p>
           <button className="secondary" onClick={props.onBrowse}>Browse routes</button></div>}
-      </> : <div className="inspector-empty"><p>Select a player on the field to edit their position and route.</p></div>}
+        </>}
+      </> : <div className="inspector-empty"><p>{props.formationDetails ? "Select a player on the field to edit their alignment." : "Select a player on the field to edit their position and route."}</p></div>}
     </div>
     <div className="panel-footer"><button className="secondary wide" disabled={count >= 7} onClick={props.onAdd}><Plus size={16} />Add player <span className="roster-count">{count} / 7</span></button></div>
   </>;

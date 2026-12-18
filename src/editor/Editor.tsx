@@ -3,20 +3,28 @@ import {
   Maximize2, Minus, MousePointer2, Pencil, Plus, Redo2, Settings2, Spline, Undo2, X,
 } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent, type RefObject } from "react";
-import type { Edit } from "../domain/history";
+import { reduceHistory, startHistory, type Edit, type History, type HistoryAction } from "../domain/history";
 import {
-  applyFormation, clampPosition, editableField, fieldBounds, mirrorPlay, nameLimit, nextSlot, resizeField, transformRoute, validMarkedField,
+  applyFormation, clampPosition, editableField, fieldBounds, mirrorPlay, nameLimit, nextSlot, resizeField, transformRoute, validFormation, validMarkedField,
   type Formation, type Play, type Player, type Point, type Route, type SavedRoute,
 } from "../domain/play";
 import { formations, routes } from "../domain/presets";
 import { convertSegment, moveHandle, routeFromPoints, type Handle } from "../domain/routes";
-import { repository, type Stored } from "../storage/repository";
+import { repository, SaveConflict, type Stored } from "../storage/repository";
 import { Field, fitView, zoomView, type Tool } from "./Field";
+import { ItemDialog, ItemName, type ItemAction } from "./ItemActions";
 import { CommitField, Inspector, Library, ToolbarButton } from "./Panels";
 import { usePlayDraft } from "./usePlayDraft";
 
 type Dialog = { type: "save-formation" } | { type: "save-route" } | { type: "swap"; formation: Formation; lost: string[] }
   | { type: "reload" } | { type: "field" };
+
+type FormationTarget = { formation: Formation; revision: number };
+type FormationEdit = FormationTarget & { history: History; description: string };
+
+function lineupFromPlay(play: Play): Formation["lineup"] {
+  return play.players.map(({ slot, label, position }) => ({ slot, label, position }));
+}
 
 const fieldSettings = [
   { name: "width", label: "Field width (yd)", min: 1, max: 120 },
@@ -50,7 +58,13 @@ const toolMessage: Record<Tool, string> = {
 };
 
 export function Editor({ record, navigationSave, navigating, onHome, onReload, onCopy }: EditorProps) {
-  const { history, status, dispatch, flush } = usePlayDraft(record);
+  const playDraft = usePlayDraft(record);
+  const [formationEdit, setFormationEdit] = useState<FormationEdit>();
+  const [formationTarget, setFormationTarget] = useState<FormationTarget>();
+  const [formationSaveError, setFormationSaveError] = useState("");
+  const [savingFormation, setSavingFormation] = useState(false);
+  const history = formationEdit?.history ?? playDraft.history;
+  const { status, flush } = playDraft;
   const play = history.present;
   const { aheadLos, behindLos } = fieldBounds(play.field);
   const fieldDepth = "startYard" in play.field ? play.field.startYard + play.field.endZoneDepth : aheadLos + behindLos;
@@ -63,10 +77,11 @@ export function Editor({ record, navigationSave, navigating, onHome, onReload, o
   const [view, setView] = useState(fitView);
   const [tab, setTab] = useState<"formations" | "routes">("formations");
   const [drawer, setDrawer] = useState<"library" | "inspector">();
-  const [customFormations, setCustomFormations] = useState<Formation[]>([]);
+  const [savedFormations, setSavedFormations] = useState<Stored<Formation>[]>([]);
   const [customRoutes, setCustomRoutes] = useState<SavedRoute[]>([]);
   const [libraryError, setLibraryError] = useState("");
   const [dialog, setDialog] = useState<Dialog>();
+  const [managingFormation, setManagingFormation] = useState<FormationTarget & { action: "rename" | "delete" }>();
   const [dialogError, setDialogError] = useState("");
   const [dialogBusy, setDialogBusy] = useState(false);
   const [copying, setCopying] = useState(false);
@@ -75,6 +90,10 @@ export function Editor({ record, navigationSave, navigating, onHome, onReload, o
   const fieldRef = useRef<SVGSVGElement>(null);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const selected = play.players.find((player) => player.id === selectedId);
+  const starters = formations.map((formation) => savedFormations.find(({ id }) => id === formation.id)?.data ?? formation)
+    .filter(({ hidden }) => !hidden);
+  const customFormations = savedFormations.map(({ data }) => data)
+    .filter(({ id, hidden }) => !hidden && !formations.some((starter) => starter.id === id));
 
   useEffect(() => {
     navigationSave.current = flush;
@@ -85,7 +104,7 @@ export function Editor({ record, navigationSave, navigating, onHome, onReload, o
     let active = true;
     void Promise.allSettled([repository.list("formations"), repository.list("routes")]).then(([forms, savedRoutes]) => {
       if (!active) return;
-      if (forms.status === "fulfilled") setCustomFormations(forms.value.map(({ data }) => data));
+      if (forms.status === "fulfilled") setSavedFormations(forms.value);
       if (savedRoutes.status === "fulfilled") setCustomRoutes(savedRoutes.value.map(({ data }) => data));
       if (forms.status === "rejected" || savedRoutes.status === "rejected") setLibraryError("Some saved library entries could not be loaded.");
     });
@@ -95,6 +114,14 @@ export function Editor({ record, navigationSave, navigating, onHome, onReload, o
   useEffect(() => {
     if (dialog && !dialogRef.current?.open) dialogRef.current?.showModal();
   }, [dialog]);
+
+  function dispatch(action: HistoryAction) {
+    if (formationEdit) {
+      setFormationEdit((current) => current && { ...current, history: reduceHistory(current.history, action) });
+    } else {
+      playDraft.dispatch(action);
+    }
+  }
 
   function commit(edit: Edit) {
     dispatch({ type: "commit", edit });
@@ -171,6 +198,7 @@ export function Editor({ record, navigationSave, navigating, onHome, onReload, o
 
   function showDialog(next: Dialog) {
     setDialogError("");
+    setFormationTarget(undefined);
     setDialog(next);
   }
 
@@ -185,6 +213,87 @@ export function Editor({ record, navigationSave, navigating, onHome, onReload, o
       .map((player) => player.label + (player.route ? " (with route)" : ""));
     if (lost.length) showDialog({ type: "swap", formation, lost });
     else apply(formation);
+  }
+
+  function targetFor(formation: Formation): FormationTarget {
+    return { formation, revision: savedFormations.find(({ id }) => id === formation.id)?.revision ?? 0 };
+  }
+
+  function resetCanvas() {
+    chooseTool("select");
+    setDrawer(undefined);
+    setView(fitView);
+    select();
+  }
+
+  function manageFormation(action: ItemAction, formation: Formation) {
+    const target = targetFor(formation);
+    if (action !== "edit") {
+      setManagingFormation({ action, ...target });
+      return;
+    }
+    const players = formation.lineup.map(({ slot, label, position }) => ({ id: slot, slot, label, position }));
+    const bounds = fieldBounds(play.field);
+    const width = Math.max(play.field.width, ...players.map(({ position }) => position.x));
+    const behindLos = Math.max(bounds.behindLos, ...players.map(({ position }) => -position.y));
+    const aheadLos = Math.max(bounds.aheadLos, ...players.map(({ position }) => position.y));
+    const field = width === play.field.width && aheadLos === bounds.aheadLos && behindLos === bounds.behindLos
+      ? play.field : { width, behindLos, aheadLos };
+    setFormationEdit({ ...target, description: formation.description ?? "",
+      history: startHistory({ ...play, name: formation.name, field, players }) });
+    setFormationSaveError("");
+    resetCanvas();
+  }
+
+  function leaveFormation() {
+    setFormationEdit(undefined);
+    resetCanvas();
+  }
+
+  async function persistFormation(formation: Formation, revision = 0, deleting = false) {
+    if (!deleting && !validFormation(formation)) throw new Error("Enter a name and keep at least one player.");
+    try {
+      if (deleting && !formations.some(({ id }) => id === formation.id)) {
+        await repository.remove("formations", formation.id, revision);
+        setSavedFormations((current) => current.filter(({ id }) => id !== formation.id));
+      } else {
+        const record = await repository.save("formations", deleting ? { ...formation, hidden: true } : formation, revision);
+        setSavedFormations((current) => [record, ...current.filter(({ id }) => id !== record.id)]);
+      }
+    } catch (error) {
+      if (error instanceof SaveConflict) {
+        try {
+          setSavedFormations(await repository.list("formations"));
+        } catch {
+          setLibraryError("Could not refresh formations. Reopen the editor to reload the library.");
+        }
+        throw new Error("This formation changed in another tab. Reopen the formation or choose it again before saving.");
+      }
+      throw new Error("Could not " + (deleting ? "delete" : "save") + " this formation. Try again.");
+    }
+  }
+
+  async function changeFormation(values: FormData) {
+    if (!managingFormation) return;
+    const { action, formation, revision } = managingFormation;
+    if (action === "delete") return persistFormation(formation, revision, true);
+    const name = String(values.get("name") ?? "").trim();
+    if (name !== formation.name) await persistFormation({ ...formation, name }, revision);
+  }
+
+  async function saveVisualFormation() {
+    if (!formationEdit || savingFormation) return;
+    setSavingFormation(true);
+    setFormationSaveError("");
+    try {
+      const { formation, revision, description } = formationEdit;
+      await persistFormation({ ...formation, name: play.name, description: description.trim(), lineup: lineupFromPlay(play) }, revision);
+      leaveFormation();
+    } catch (error) {
+      setFormationSaveError(error instanceof Error ? error.message : "Could not save this formation.");
+    } finally {
+      setSavingFormation(false);
+    }
   }
 
   function pickRoute(entry: SavedRoute, scale: number, mirror: boolean) {
@@ -220,7 +329,7 @@ export function Editor({ record, navigationSave, navigating, onHome, onReload, o
       return;
     }
     const name = String(values.get("name") ?? "").trim();
-    if (!name) {
+    if (!name && !(dialog.type === "save-formation" && formationTarget)) {
       setDialogError("Enter a name.");
       return;
     }
@@ -228,12 +337,10 @@ export function Editor({ record, navigationSave, navigating, onHome, onReload, o
     setDialogError("");
     try {
       if (dialog.type === "save-formation") {
-        const formation: Formation = {
+        const details = formationTarget?.formation ?? {
           id: crypto.randomUUID(), name, description: String(values.get("description") ?? "").trim(),
-          lineup: play.players.map(({ slot, label, position }) => ({ slot, label, position })),
         };
-        await repository.save("formations", formation);
-        setCustomFormations((current) => [formation, ...current]);
+        await persistFormation({ ...details, lineup: lineupFromPlay(play) }, formationTarget?.revision);
         setTab("formations");
       } else if (selected?.route) {
         const entry = { id: crypto.randomUUID(), name, route: selected.route };
@@ -242,8 +349,8 @@ export function Editor({ record, navigationSave, navigating, onHome, onReload, o
         setTab("routes");
       }
       setDialog(undefined);
-    } catch {
-      setDialogError("Could not save to the library. Try again.");
+    } catch (error) {
+      setDialogError(dialog.type === "save-formation" && error instanceof Error ? error.message : "Could not save to the library. Try again.");
     } finally {
       setDialogBusy(false);
     }
@@ -265,7 +372,7 @@ export function Editor({ record, navigationSave, navigating, onHome, onReload, o
 
   function shortcuts(event: KeyboardEvent) {
     const target = event.target instanceof Element ? event.target : undefined;
-    if (dialog || copying || navigating || event.defaultPrevented || target?.closest("input, textarea, select")) return;
+    if (dialog || managingFormation || copying || navigating || savingFormation || event.defaultPrevented || target?.closest("input, textarea, select")) return;
     if ((event.ctrlKey || event.metaKey) && ["z", "y"].includes(event.key.toLowerCase())) {
       event.preventDefault();
       changeHistory(event.shiftKey || event.key.toLowerCase() === "y" ? "redo" : "undo");
@@ -301,56 +408,63 @@ export function Editor({ record, navigationSave, navigating, onHome, onReload, o
 
   const panelClass = (panel: typeof drawer) => drawer === panel ? " drawer-open" : "";
   const failed = status === "failed" || status === "conflict";
+  const editorBusy = copying || navigating || savingFormation;
   return (
     <div className="editor">
-      <header className="editor-header" inert={copying || navigating}>
-        <button className="back-button" aria-label="Back to saved plays" title="Back to saved plays" onClick={onHome}>
-          <ArrowLeft size={16} /><span>Saved plays</span>
+      <header className="editor-header" inert={editorBusy}>
+        <button className="back-button" aria-label={formationEdit ? "Cancel formation edit" : "Back to saved plays"}
+          title={formationEdit ? "Cancel formation edit" : "Back to saved plays"} onClick={formationEdit ? leaveFormation : onHome}>
+          <ArrowLeft size={16} /><span>{formationEdit ? "Cancel" : "Saved plays"}</span>
         </button>
-        <CommitField label="Play name" value={play.name} limit={nameLimit} hiddenLabel
+        <CommitField key={formationEdit ? "formation" : "play"} label={formationEdit ? "Formation name" : "Play name"} value={play.name} limit={nameLimit} hiddenLabel
           onCommit={(name) => commit((current) => ({ ...current, name }))} />
-        <div className={"save-status" + (failed ? " status-error" : "")} role="status">
+        {formationEdit ? <button className="primary formation-save" disabled={!play.players.length || savingFormation}
+          onClick={() => void saveVisualFormation()}>{savingFormation ? "Saving…" : "Save formation"}</button>
+          : <div className={"save-status" + (failed ? " status-error" : "")} role="status">
           {failed ? <CircleAlert size={15} /> : status === "saving" ? <LoaderCircle size={15} className="spinner" /> : <Check size={16} />}
           {failed ? "Save failed" : status === "saving" ? "Saving…" : "Saved"}
-        </div>
+        </div>}
       </header>
-      {failed && <div className="save-banner" role="alert">
+      {formationEdit && formationSaveError && <div className="save-banner" role="alert">{formationSaveError}</div>}
+      {!formationEdit && failed && <div className="save-banner" role="alert">
         <span>{saveError || (status === "conflict" ? "Another tab saved a newer version of this play." : "Could not save. Your draft is still open.")}</span>
         {status === "conflict" ? <>
           <button disabled={copying} onClick={() => void saveCopy()}>{copying ? "Saving copy…" : "Save as copy"}</button>
           <button disabled={copying} onClick={() => showDialog({ type: "reload" })}>Reopen saved play</button>
         </> : <button onClick={() => void flush()}>Retry save</button>}
       </div>}
-      <div className="toolbar" aria-label="Editor tools" inert={copying || navigating}>
+      <div className="toolbar" aria-label="Editor tools" inert={editorBusy}>
         <div className="toolbar-group mobile-tools">
-          <ToolbarButton label="Open library" pressed={drawer === "library"} onClick={() => setDrawer(drawer === "library" ? undefined : "library")}><Layers3 size={17} /></ToolbarButton>
+          {!formationEdit && <ToolbarButton label="Open library" pressed={drawer === "library"} onClick={() => setDrawer(drawer === "library" ? undefined : "library")}><Layers3 size={17} /></ToolbarButton>}
           <ToolbarButton label="Open inspector" pressed={drawer === "inspector"} onClick={() => setDrawer(drawer === "inspector" ? undefined : "inspector")}><Settings2 size={17} /></ToolbarButton>
         </div>
         <div className="toolbar-group">
           <ToolbarButton label="Select" pressed={tool === "select"} onClick={() => chooseTool("select")}><MousePointer2 size={17} /><span>Select</span></ToolbarButton>
-          <ToolbarButton label="Point route" pressed={tool === "point"} disabled={!selected} onClick={() => chooseTool("point")}><Spline size={17} /><span>Point</span></ToolbarButton>
-          <ToolbarButton label="Freehand route" pressed={tool === "freehand"} disabled={!selected} onClick={() => chooseTool("freehand")}><Pencil size={16} /><span>Freehand</span></ToolbarButton>
+          {!formationEdit && <>
+            <ToolbarButton label="Point route" pressed={tool === "point"} disabled={!selected} onClick={() => chooseTool("point")}><Spline size={17} /><span>Point</span></ToolbarButton>
+            <ToolbarButton label="Freehand route" pressed={tool === "freehand"} disabled={!selected} onClick={() => chooseTool("freehand")}><Pencil size={16} /><span>Freehand</span></ToolbarButton>
+          </>}
           <ToolbarButton label="Pan" pressed={tool === "pan"} onClick={() => chooseTool("pan")}><Hand size={16} /><span>Pan</span></ToolbarButton>
         </div>
         <div className="toolbar-group">
           <ToolbarButton label="Undo" disabled={!history.past.length} onClick={() => changeHistory("undo")}><Undo2 size={17} /></ToolbarButton>
           <ToolbarButton label="Redo" disabled={!history.future.length} onClick={() => changeHistory("redo")}><Redo2 size={17} /></ToolbarButton>
-          <ToolbarButton label="Mirror play" onClick={() => { chooseTool("select"); commit(mirrorPlay); }}><FlipHorizontal2 size={17} /><span>Mirror</span></ToolbarButton>
+          <ToolbarButton label={formationEdit ? "Mirror formation" : "Mirror play"} onClick={() => { chooseTool("select"); commit(mirrorPlay); }}><FlipHorizontal2 size={17} /><span>Mirror</span></ToolbarButton>
         </div>
       </div>
-      <div className="editor-main" inert={copying || navigating}>
+      <div className={"editor-main" + (formationEdit ? " formation-main" : "")} inert={editorBusy}>
         {drawer && <button className="drawer-overlay" aria-label="Close panel" onClick={() => setDrawer(undefined)} />}
-        <aside aria-label="Library" className={"editor-panel library-panel" + panelClass("library")}>
-          <Library tab={tab} setTab={setTab} formations={formations} routes={routes} customFormations={customFormations}
+        {!formationEdit && <aside aria-label="Library" className={"editor-panel library-panel" + panelClass("library")}>
+          <Library tab={tab} setTab={setTab} formations={starters} routes={routes} customFormations={customFormations}
             customRoutes={customRoutes} selected={selected} error={libraryError} onClose={() => setDrawer(undefined)}
-            onFormation={pickFormation} onRoute={pickRoute}
+            onFormation={pickFormation} onFormationAction={manageFormation} onRoute={pickRoute}
             onSaveFormation={() => play.players.length ? showDialog({ type: "save-formation" }) : setLibraryError("Add a player before saving a formation.")}
             onSaveRoute={() => showDialog({ type: "save-route" })} />
-        </aside>
+        </aside>}
         <main className="stage">
-          <div className="stage-header"><div className="field-heading"><strong>Practice field</strong><span>{play.field.width} × {fieldDepth} yd</span></div>
+          <div className="stage-header"><div className="field-heading"><strong>{formationEdit ? "Edit formation" : "Practice field"}</strong><span>{play.field.width} × {fieldDepth} yd</span></div>
             <div className="field-controls">
-              <ToolbarButton label="Field settings" onClick={() => showDialog({ type: "field" })}><Settings2 size={16} /><span>Field</span></ToolbarButton>
+              {!formationEdit && <ToolbarButton label="Field settings" onClick={() => showDialog({ type: "field" })}><Settings2 size={16} /><span>Field</span></ToolbarButton>}
               <label className="snap-control"><Crosshair size={15} /><span>Snap</span><select aria-label="Grid snapping" value={snap}
                 onChange={(event) => setSnap(Number(event.target.value))}>
                 <option value="0">Off</option><option value="0.5">½ yd</option><option value="1">1 yd</option>
@@ -381,6 +495,12 @@ export function Editor({ record, navigationSave, navigating, onHome, onReload, o
         </main>
         <aside aria-label="Inspector" className={"editor-panel inspector-panel" + panelClass("inspector")}>
           <Inspector player={selected} count={play.players.length} handle={handle} onClose={() => setDrawer(undefined)}
+            formationDetails={formationEdit && <label className="form-field formation-description"><span>Description</span>
+              <textarea value={formationEdit.description} rows={2} maxLength={240} onChange={(event) => {
+                const description = event.target.value;
+                setFormationEdit((current) => current && { ...current, description });
+              }} />
+            </label>}
             onAdd={() => addPlayer()} onDuplicate={() => addPlayer(true)} onDelete={deletePlayer}
             onLabel={(label) => selected && updatePlayer(selected.id, (player) => ({ ...player, label }))}
             onPosition={(position) => selected && updatePlayer(selected.id, (player) => ({ ...player, position: clampPosition(position, play.field) }))}
@@ -406,18 +526,39 @@ export function Editor({ record, navigationSave, navigating, onHome, onReload, o
                   </label>
                 ))}
               </> : <>
-                <label className="form-field"><span>Name</span><input name="name" maxLength={nameLimit} required autoFocus /></label>
-                {dialog.type === "save-formation" && <label className="form-field"><span>Description</span>
-                  <textarea name="description" maxLength={240} rows={3} /></label>}
+                {dialog.type === "save-formation" && <label className="form-field"><span>Save to</span>
+                  <select value={formationTarget?.formation.id ?? ""} onChange={(event) => {
+                    const formation = [...starters, ...customFormations].find(({ id }) => id === event.target.value);
+                    setFormationTarget(formation ? targetFor(formation) : undefined);
+                    setDialogError("");
+                  }}>
+                    <option value="">New formation</option>
+                    {starters.length > 0 && <optgroup label="Starter formations">{starters.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}</optgroup>}
+                    {customFormations.length > 0 && <optgroup label="My formations">{customFormations.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}</optgroup>}
+                  </select>
+                </label>}
+                {formationTarget ? <p>Replace the lineup in “{formationTarget.formation.name}” with the players on the field.</p> : <>
+                  <label className="form-field"><span>Name</span><input name="name" maxLength={nameLimit} required autoFocus /></label>
+                  {dialog.type === "save-formation" && <label className="form-field"><span>Description</span>
+                    <textarea name="description" maxLength={240} rows={3} /></label>}
+                </>}
               </>}
           {dialogError && <p className="inline-error" role="alert">{dialogError}</p>}
           <div className="dialog-actions">
             <button type="button" className="secondary" disabled={dialogBusy} onClick={() => setDialog(undefined)}>Cancel</button>
             <button className="primary" disabled={dialogBusy}>{dialog.type === "swap" ? "Apply formation"
-              : dialog.type === "reload" ? "Reopen" : dialog.type === "field" ? "Apply field settings" : dialogBusy ? "Saving…" : "Save"}</button>
+              : dialog.type === "reload" ? "Reopen" : dialog.type === "field" ? "Apply field settings"
+                : dialogBusy ? "Saving…" : formationTarget ? "Replace formation" : "Save"}</button>
           </div>
         </form>
       </dialog>}
+      {managingFormation && <ItemDialog
+        title={managingFormation.action === "rename" ? "Rename formation" : "Delete formation"}
+        submitLabel={managingFormation.action === "rename" ? "Rename" : "Delete"}
+        destructive={managingFormation.action === "delete"} onClose={() => setManagingFormation(undefined)} onSubmit={changeFormation}>
+        {managingFormation.action === "rename" ? <ItemName name={managingFormation.formation.name} />
+            : <p>Delete “{managingFormation.formation.name}” from the formation library?</p>}
+      </ItemDialog>}
     </div>
   );
 }
